@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# stackctl distribution v1
+source_repo=''
+source_revision=''
+set -euo pipefail
+
+die() { printf 'stackctl: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  printf '%s\n' 'stackctl [-f COMPOSE_FILE] {up|down|stop|start|restart|status|logs} [SERVICE...]' \
+    'stackctl update' 'bash stackctl install OWNER/REPO'
+}
+
+download() {
+  curl -qfsS --proto '=https' --max-time 30 --max-filesize 1048576 "$@"
+}
+
+install_from_main() (
+  local repo=$1 dir=$2 rev stage target
+  [[ $EUID != 0 ]] || die 'run as a regular user'
+  [[ $repo =~ ^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] || die 'expected OWNER/REPO'
+  [[ $dir == /* ]] || die 'installation directory must be absolute'
+  mkdir -p -- "$dir"
+  target=$dir/stackctl
+  exec 9<"$dir"
+  flock -n 9 || die 'another installation is running'
+  [[ ! -L $target ]] || die 'refusing to replace a symlink'
+  if [[ -e $target ]]; then
+    [[ -f $target ]] || die 'refusing to replace a non-regular file'
+    [[ $(sed -n '2p' "$target") == '# stackctl distribution v1' && 
+       $(sed -n '3p' "$target") == "source_repo='$repo'" ]] || die 'not an installation from this repository'
+  fi
+
+  rev=$(download -H 'Accept: application/vnd.github.sha' "https://api.github.com/repos/$repo/commits/main") || die 'cannot resolve main'
+  [[ $rev =~ ^[a-f0-9]{40}$ ]] || die 'invalid revision'
+  stage=$(mktemp -d -- "$dir/.stackctl.XXXXXX")
+  trap 'rm -f -- "$stage/source" "$stage/stackctl"; rmdir -- "$stage"' EXIT
+  download "https://raw.githubusercontent.com/$repo/$rev/bin/stackctl" > "$stage/source" || die 'download failed'
+  [[ $(head -n 4 "$stage/source") == $'#!/usr/bin/env bash\n# stackctl distribution v1\nsource_repo=\x27\x27\nsource_revision=\x27\x27' ]] || die 'invalid distribution header'
+  {
+    head -n 2 "$stage/source"
+    printf "source_repo='%s'\nsource_revision='%s'\n" "$repo" "$rev"
+    tail -n +5 "$stage/source"
+  } > "$stage/stackctl"
+  bash -n "$stage/stackctl" || die 'invalid shell syntax'
+  if [[ -f $target ]] && cmp -s -- "$target" "$stage/stackctl"; then
+    [[ -x $target ]] || die 'installed command is not executable'
+    printf 'Already installed: %s\n' "$rev"
+    exit 0
+  fi
+  chmod 755 -- "$stage/stackctl"
+  mv -fT -- "$stage/stackctl" "$target"
+  printf 'Installed: %s (%s)\n' "$target" "$rev"
+)
+
+project_file() {
+  local dir candidate
+  local -a matches
+  dir=$(pwd -P)
+  while :; do
+    matches=()
+    for candidate in compose.yaml compose.yml docker-compose.yaml docker-compose.yml; do
+      [[ ! -f ${dir%/}/$candidate ]] || matches+=("${dir%/}/$candidate")
+    done
+    case ${#matches[@]} in
+      1) printf '%s\n' "${matches[0]}"; return ;;
+      0) ;;
+      *) die 'multiple Compose files found; use -f' ;;
+    esac
+    [[ $dir != / && ! -e $dir/.git ]] || die 'no Compose file found; use -f'
+    dir=${dir%/*}; dir=${dir:-/}
+  done
+}
+
+case ${1-} in
+  ''|-h|--help) usage; exit ;;
+  --version) printf '%s\n' "${source_revision:-uninstalled}"; exit ;;
+  install)
+    [[ $# == 2 && -z $source_repo ]] || die 'use the uninstalled script: bash stackctl install OWNER/REPO'
+    install_from_main "$2" "$HOME/.local/bin"; exit ;;
+  update)
+    [[ $# == 1 && -n $source_repo ]] || die 'run update from an installed stackctl'
+    self=$(realpath -e -- "${BASH_SOURCE[0]}")
+    [[ ${self##*/} == stackctl ]] || die 'installation path cannot be identified'
+    install_from_main "$source_repo" "${self%/*}"; exit ;;
+esac
+
+file=''
+if [[ ${1-} == -f ]]; then
+  [[ $# -ge 3 && -f $2 ]] || die 'use -f with an existing Compose file'
+  # Preserve the file's directory even when the file is a symbolic link.
+  parent=$(cd -P -- "$(dirname -- "$2")" && pwd -P)
+  file=${parent%/}/${2##*/}
+  shift 2
+fi
+action=${1-}
+shift
+for service in "$@"; do
+  [[ $service =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] || die "invalid service name: $service"
+done
+args=()
+case $action in
+  up) args=(up -d); if (( $# )); then args+=(--no-deps); fi ;;
+  status) args=(ps -a) ;;
+  down|stop|start|restart|logs) args=("$action") ;;
+  *) die "unknown command: $action" ;;
+esac
+[[ -n $file ]] || file=$(project_file)
+parent=${file%/*}
+unset COMPOSE_FILE COMPOSE_PROJECT_NAME
+cd -- "${parent:-/}"
+exec docker compose --project-directory "$PWD" -f "$file" "${args[@]}" "$@"
