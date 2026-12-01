@@ -4,19 +4,350 @@ source_repo=''
 source_revision=''
 set -euo pipefail
 
+catalog_file=''
+stack_ids=()
+declare -A stack_compose=() stack_env=() stack_project=() stack_enabled=()
+
 die() { printf 'stackctl: %s\n' "$*" >&2; exit 1; }
 
 usage() {
   printf '%s\n' 'stackctl [-f COMPOSE_FILE] {up|down|stop|start|restart|status|logs} [SERVICE...]' \
-    'stackctl update' 'bash stackctl install OWNER/REPO'
+    'stackctl stack [--catalog DIR] list' \
+    'stackctl stack [--catalog DIR] {status|up|down} {ID...|--enabled}' \
+    'stackctl stack [--catalog DIR] {status|up} ID -- SERVICE...' \
+    'stackctl update' \
+    'bash stackctl install [--catalog-dir DIR] OWNER/REPO'
 }
 
 download() {
   curl -qfsS --proto '=https' --max-time 30 --max-filesize 1048576 "$@"
 }
 
+config_root() {
+  local base=${XDG_CONFIG_HOME-}
+  if [[ -z $base ]]; then
+    [[ -n ${HOME-} ]] || die 'HOME is not set'
+    base=$HOME/.config
+  fi
+  [[ $base == /* ]] || die 'XDG_CONFIG_HOME must be an absolute path'
+  printf '%s\n' "${base%/}/stackctl"
+}
+
+absolute_dir() {
+  local value=$1
+  [[ $value == /* ]] || return 1
+  [[ $value != *[$'\t\r\n']* ]] || return 1
+  while [[ $value == ?*/ && $value != / ]]; do value=${value%/}; done
+  printf '%s\n' "$value"
+}
+
+configured_catalog_dir() {
+  local file=$1 line value=''
+  while IFS= read -r line || [[ -n $line ]]; do
+    case $line in
+      ''|'#'*) ;;
+      catalog_dir=*) value=${line#catalog_dir=} ;;
+    esac
+  done < "$file"
+  [[ -n $value ]] || die "missing catalog_dir in $file"
+  absolute_dir "$value" || die "invalid catalog_dir in $file"
+}
+
+# Records the chosen catalog directory in the user configuration. The catalog
+# itself is never created or modified here; existing configuration is kept.
+write_catalog_config() {
+  local dir=$1 file tmp
+  file=$(config_root)/config
+  [[ -d ${file%/*} ]] || mkdir -p -- "${file%/*}" || die "cannot create ${file%/*}"
+  [[ ! -L $file ]] || die "refusing to replace a symlink: $file"
+  if [[ -e $file ]]; then
+    [[ -f $file ]] || die "refusing to replace a non-regular file: $file"
+    return 0
+  fi
+  tmp=$(mktemp -- "${file%/*}/.config.XXXXXX") || die 'cannot create configuration'
+  if ! printf 'catalog_dir=%s\n' "$dir" > "$tmp" || ! chmod 644 -- "$tmp"; then
+    rm -f -- "$tmp"
+    die 'cannot write configuration'
+  fi
+  mv -fT -- "$tmp" "$file" || { rm -f -- "$tmp"; die 'cannot install configuration'; }
+}
+
+# Precedence: explicit option, then STACKCTL_CATALOG_DIR, then the existing
+# user configuration. Only a clean installation without a selection prompts;
+# without a terminal the default is used, so automation needs no answers.
+select_catalog_dir() {
+  local requested=${1-} file stored default reply
+  if [[ -n $requested ]]; then
+    requested=$(absolute_dir "$requested") || die 'catalog directory must be an absolute path'
+  fi
+  file=$(config_root)/config
+  if [[ -f $file ]]; then
+    stored=$(configured_catalog_dir "$file") || exit 1
+    if [[ -n $requested && $stored != "$requested" ]]; then
+      die "catalog directory already configured in $file; edit it manually to change it"
+    fi
+    printf '%s\n' "$stored"
+    return 0
+  fi
+  if [[ -n $requested ]]; then
+    printf '%s\n' "$requested"
+    return 0
+  fi
+  default=$(config_root)
+  if [[ -t 0 ]]; then
+    printf 'Default catalog: %s/stacks.yaml\n' "$default" >&2
+    printf 'Catalog directory [%s]: ' "$default" >&2
+    IFS= read -r reply || reply=''
+    if [[ -z $reply ]]; then
+      printf '%s\n' "$default"
+      return 0
+    fi
+    absolute_dir "$reply" || die 'catalog directory must be an absolute path'
+    return 0
+  fi
+  printf '%s\n' "$default"
+}
+
+trim() {
+  local value=$1
+  value=${value#"${value%%[![:space:]]*}"}
+  value=${value%"${value##*[![:space:]]}"}
+  printf '%s\n' "$value"
+}
+
+# Catalog mode keeps every value literal. The reader only splits the small
+# documented subset and never evaluates or sources the file.
+catalog_error() { die "invalid catalog $catalog_file: $*"; }
+
+catalog_add_entry() {
+  local id=$1 compose=$2 env=$3 project=$4 enabled=$5 line=$6 other
+  [[ -n $id ]] || catalog_error "line $line: entry without id"
+  [[ $id =~ ^[a-z][a-z0-9-]*$ ]] || catalog_error "line $line: invalid id: $id"
+  [[ -z ${stack_compose[$id]+set} ]] || catalog_error "line $line: duplicate id: $id"
+  [[ -n $compose ]] || catalog_error "line $line: stack $id has no compose"
+  [[ $compose == /* ]] || catalog_error "line $line: compose for $id must be absolute"
+  [[ $compose != *[$'\t\r\n']* ]] || catalog_error "line $line: invalid compose path for $id"
+  [[ -f $compose ]] || catalog_error "line $line: compose file for $id not found: $compose"
+  if [[ -n $env ]]; then
+    [[ $env == /* ]] || catalog_error "line $line: env for $id must be absolute"
+    [[ $env != *[$'\t\r\n']* ]] || catalog_error "line $line: invalid env path for $id"
+    [[ -f $env ]] || catalog_error "line $line: env file for $id not found: $env"
+  fi
+  if [[ -z $project ]]; then
+    project=$id
+  fi
+  [[ $project =~ ^[a-z0-9][a-z0-9_-]*$ ]] || catalog_error "line $line: invalid project for $id: $project"
+  for other in "${stack_ids[@]}"; do
+    [[ ${stack_project[$other]} != "$project" ]] || \
+      catalog_error "line $line: duplicate Compose project for $id and $other: $project"
+  done
+  [[ $enabled == true || $enabled == false ]] || catalog_error "line $line: enabled for $id must be true or false"
+  stack_ids+=("$id")
+  stack_compose[$id]=$compose
+  stack_env[$id]=$env
+  stack_project[$id]=$project
+  stack_enabled[$id]=$enabled
+}
+
+catalog_load() {
+  local file=$1 line text key value lineno=0 root=0 entry=0 entry_line=0
+  local cur_id='' cur_compose='' cur_env='' cur_project='' cur_enabled=true
+  local have_id=0 have_compose=0 have_env=0 have_project=0 have_enabled=0
+  stack_ids=()
+  stack_compose=()
+  stack_env=()
+  stack_project=()
+  stack_enabled=()
+  while IFS= read -r line || [[ -n $line ]]; do
+    lineno=$((lineno + 1))
+    [[ $line != *[$'\t\r']* ]] || catalog_error "line $lineno: tabs and carriage returns are not supported"
+    text=$(trim "$line")
+    [[ -z $text ]] && continue
+    [[ $text == \#* ]] && continue
+    if (( root == 0 )); then
+      if [[ $text == 'stacks:' ]]; then
+        root=1
+        continue
+      fi
+      if [[ $text == 'stacks: []' ]]; then
+        root=1
+        continue
+      fi
+      catalog_error "line $lineno: expected 'stacks:'"
+    fi
+    if [[ $text == -* ]]; then
+      if (( entry )); then
+        catalog_add_entry "$cur_id" "$cur_compose" "$cur_env" "$cur_project" "$cur_enabled" "$entry_line"
+      fi
+      entry=1
+      entry_line=$lineno
+      cur_id='' cur_compose='' cur_env='' cur_project='' cur_enabled=true
+      have_id=0 have_compose=0 have_env=0 have_project=0 have_enabled=0
+      text=$(trim "${text#-}")
+      [[ -n $text ]] || catalog_error "line $lineno: entry must start with id"
+    elif (( entry == 0 )); then
+      catalog_error "line $lineno: unexpected content outside a stack entry"
+    fi
+    [[ $text == *:* ]] || catalog_error "line $lineno: expected 'key: value'"
+    key=$(trim "${text%%:*}")
+    value=$(trim "${text#*:}")
+    [[ $key =~ ^[a-z_]+$ ]] || catalog_error "line $lineno: invalid key: $key"
+    [[ $value != [\"\']* ]] || catalog_error "line $lineno: quotes are not supported"
+    case $key in
+      id)
+        (( have_id == 0 )) || catalog_error "line $lineno: duplicate id in entry"
+        have_id=1; cur_id=$value ;;
+      compose)
+        (( have_compose == 0 )) || catalog_error "line $lineno: duplicate compose in entry"
+        have_compose=1; cur_compose=$value ;;
+      env)
+        (( have_env == 0 )) || catalog_error "line $lineno: duplicate env in entry"
+        have_env=1; cur_env=$value ;;
+      project)
+        (( have_project == 0 )) || catalog_error "line $lineno: duplicate project in entry"
+        have_project=1; cur_project=$value ;;
+      enabled)
+        (( have_enabled == 0 )) || catalog_error "line $lineno: duplicate enabled in entry"
+        have_enabled=1; cur_enabled=$value ;;
+      *) catalog_error "line $lineno: unknown key: $key" ;;
+    esac
+  done < "$file"
+  (( root )) || catalog_error 'missing stacks section'
+  if (( entry )); then
+    catalog_add_entry "$cur_id" "$cur_compose" "$cur_env" "$cur_project" "$cur_enabled" "$entry_line"
+  fi
+}
+
+# Precedence for operations: --catalog, then STACKCTL_CATALOG_DIR, then the
+# user configuration written by install. The working directory is never used.
+operation_catalog_dir() {
+  local requested=${1-} file
+  if [[ -n $requested ]]; then
+    requested=$(absolute_dir "$requested") || die 'catalog directory must be an absolute path'
+    printf '%s\n' "$requested"
+    return 0
+  fi
+  if [[ -n ${STACKCTL_CATALOG_DIR-} ]]; then
+    requested=$(absolute_dir "$STACKCTL_CATALOG_DIR") || die 'STACKCTL_CATALOG_DIR must be an absolute path'
+    printf '%s\n' "$requested"
+    return 0
+  fi
+  file=$(config_root)/config
+  if [[ -f $file ]]; then
+    configured_catalog_dir "$file"
+    return 0
+  fi
+  die 'no catalog configured; use --catalog DIR or STACKCTL_CATALOG_DIR'
+}
+
+stack_mode() {
+  local catalog='' action='' batch=0 services_only=0
+  local -a ids=() services=() targets=()
+  local id compose parent project envfile
+  local -a args=()
+  while (( $# )); do
+    case $1 in
+      --catalog)
+        [[ $# -ge 2 && -n $2 && -z $catalog ]] || die 'use --catalog DIR once'
+        catalog=$2
+        shift 2 ;;
+      --enabled)
+        (( batch == 0 )) || die 'use --enabled once'
+        batch=1
+        shift ;;
+      --)
+        services_only=1
+        shift
+        services=("$@")
+        break ;;
+      -*)
+        die "unknown option: $1" ;;
+      *)
+        if [[ -z $action ]]; then
+          action=$1
+        else
+          ids+=("$1")
+        fi
+        shift ;;
+    esac
+  done
+  [[ -n $action ]] || die 'stack: missing command'
+  if (( services_only )) && [[ $action == down ]]; then
+    die 'down operates the whole stack; service selection is not supported'
+  fi
+  catalog=$(operation_catalog_dir "$catalog")
+  catalog_file=${catalog%/}/stacks.yaml
+  [[ -f $catalog_file ]] || die "catalog not found: $catalog_file"
+  catalog_load "$catalog_file"
+
+  if [[ $action == list ]]; then
+    (( ${#ids[@]} == 0 && batch == 0 && services_only == 0 )) || die 'list takes no selection'
+    for id in "${stack_ids[@]}"; do
+      printf '%s\t%s\n' "$id" "${stack_enabled[$id]}"
+    done
+    return 0
+  fi
+  case $action in
+    up|status|down) ;;
+    *) die "unknown stack command: $action" ;;
+  esac
+  if (( services_only )); then
+    (( ${#services[@]} )) || die 'no service selected after --'
+    (( ${#ids[@]} == 1 && batch == 0 )) || die 'service selection requires exactly one stack id'
+  fi
+  if (( batch )); then
+    (( ${#ids[@]} == 0 )) || die 'use either stack ids or --enabled, not both'
+    for id in "${stack_ids[@]}"; do
+      [[ ${stack_enabled[$id]} == true ]] && targets+=("$id")
+    done
+    (( ${#targets[@]} )) || die 'no enabled stacks in catalog'
+    printf 'stackctl: targets: %s\n' "$(IFS=' '; printf '%s' "${targets[*]}")" >&2
+  else
+    (( ${#ids[@]} )) || die 'select a stack id or --enabled'
+    for id in "${ids[@]}"; do
+      [[ -n ${stack_compose[$id]+set} ]] || die "unknown stack id: $id"
+      for compose in "${targets[@]}"; do
+        [[ $compose != "$id" ]] || die "duplicate stack id in selection: $id"
+      done
+      targets+=("$id")
+    done
+  fi
+  for compose in "${services[@]}"; do
+    [[ $compose =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] || die "invalid service name: $compose"
+  done
+
+  for id in "${targets[@]}"; do
+    compose=${stack_compose[$id]}
+    parent=${compose%/*}
+    [[ -n $parent ]] || parent=/
+    project=${stack_project[$id]}
+    envfile=${stack_env[$id]}
+    args=()
+    case $action in
+      up) args=(up -d); if (( ${#services[@]} )); then args+=(--no-deps); fi ;;
+      status) args=(ps -a) ;;
+      down) args=(down) ;;
+    esac
+    if [[ -n $envfile ]]; then
+      (
+        unset COMPOSE_FILE COMPOSE_PROJECT_NAME
+        cd -- "$parent"
+        exec docker compose --project-directory "$parent" --project-name "$project" \
+          -f "$compose" --env-file "$envfile" "${args[@]}" "${services[@]}"
+      ) || exit
+    else
+      (
+        unset COMPOSE_FILE COMPOSE_PROJECT_NAME
+        cd -- "$parent"
+        exec docker compose --project-directory "$parent" --project-name "$project" \
+          -f "$compose" "${args[@]}" "${services[@]}"
+      ) || exit
+    fi
+  done
+}
+
 install_from_main() (
-  local repo=$1 dir=$2 rev stage target
+  local repo=$1 dir=$2 catalog=${3-} rev stage target
   [[ $EUID != 0 ]] || die 'run as a regular user'
   [[ $repo =~ ^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] || die 'expected OWNER/REPO'
   [[ $dir == /* ]] || die 'installation directory must be absolute'
@@ -43,6 +374,7 @@ install_from_main() (
     tail -n +5 "$stage/source"
   } > "$stage/stackctl"
   bash -n "$stage/stackctl" || die 'invalid shell syntax'
+  [[ -z $catalog ]] || write_catalog_config "$catalog"
   if [[ -f $target ]] && cmp -s -- "$target" "$stage/stackctl"; then
     [[ -x $target ]] || die 'installed command is not executable'
     printf 'Already installed: %s\n' "$rev"
@@ -76,13 +408,32 @@ case ${1-} in
   ''|-h|--help) usage; exit ;;
   --version) printf '%s\n' "${source_revision:-uninstalled}"; exit ;;
   install)
-    [[ $# == 2 && -z $source_repo ]] || die 'use the uninstalled script: bash stackctl install OWNER/REPO'
-    install_from_main "$2" "$HOME/.local/bin"; exit ;;
+    [[ -z $source_repo ]] || die 'use the uninstalled script: bash stackctl install OWNER/REPO'
+    shift
+    catalog=''
+    while [[ ${1-} == --catalog-dir ]]; do
+      [[ $# -ge 2 && -n $2 && -z $catalog ]] || die 'use --catalog-dir DIR once'
+      catalog=$2
+      shift 2
+    done
+    [[ $# == 1 ]] || die 'use the uninstalled script: bash stackctl install [--catalog-dir DIR] OWNER/REPO'
+    if [[ -z $catalog ]]; then
+      catalog=${STACKCTL_CATALOG_DIR-}
+    fi
+    catalog=$(select_catalog_dir "$catalog")
+    [[ -n ${HOME-} ]] || die 'HOME is not set'
+    install_from_main "$1" "$HOME/.local/bin" "$catalog"
+    exit ;;
   update)
     [[ $# == 1 && -n $source_repo ]] || die 'run update from an installed stackctl'
     self=$(realpath -e -- "${BASH_SOURCE[0]}")
     [[ ${self##*/} == stackctl ]] || die 'installation path cannot be identified'
-    install_from_main "$source_repo" "${self%/*}"; exit ;;
+    install_from_main "$source_repo" "${self%/*}"
+    exit ;;
+  stack)
+    shift
+    stack_mode "$@"
+    exit ;;
 esac
 
 file=''
