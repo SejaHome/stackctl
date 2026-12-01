@@ -8,15 +8,101 @@ die() { printf 'stackctl: %s\n' "$*" >&2; exit 1; }
 
 usage() {
   printf '%s\n' 'stackctl [-f COMPOSE_FILE] {up|down|stop|start|restart|status|logs} [SERVICE...]' \
-    'stackctl update' 'bash stackctl install OWNER/REPO'
+    'stackctl update' \
+    'bash stackctl install [--catalog-dir DIR] OWNER/REPO'
 }
 
 download() {
   curl -qfsS --proto '=https' --max-time 30 --max-filesize 1048576 "$@"
 }
 
+config_root() {
+  local base=${XDG_CONFIG_HOME-}
+  if [[ -z $base ]]; then
+    [[ -n ${HOME-} ]] || die 'HOME is not set'
+    base=$HOME/.config
+  fi
+  [[ $base == /* ]] || die 'XDG_CONFIG_HOME must be an absolute path'
+  printf '%s\n' "${base%/}/stackctl"
+}
+
+absolute_dir() {
+  local value=$1
+  [[ $value == /* ]] || return 1
+  [[ $value != *[$'\t\r\n']* ]] || return 1
+  while [[ $value == ?*/ && $value != / ]]; do value=${value%/}; done
+  printf '%s\n' "$value"
+}
+
+configured_catalog_dir() {
+  local file=$1 line value=''
+  while IFS= read -r line || [[ -n $line ]]; do
+    case $line in
+      ''|'#'*) ;;
+      catalog_dir=*) value=${line#catalog_dir=} ;;
+    esac
+  done < "$file"
+  [[ -n $value ]] || die "missing catalog_dir in $file"
+  absolute_dir "$value" || die "invalid catalog_dir in $file"
+}
+
+# Records the chosen catalog directory in the user configuration. The catalog
+# itself is never created or modified here; existing configuration is kept.
+write_catalog_config() {
+  local dir=$1 file tmp
+  file=$(config_root)/config
+  [[ -d ${file%/*} ]] || mkdir -p -- "${file%/*}" || die "cannot create ${file%/*}"
+  [[ ! -L $file ]] || die "refusing to replace a symlink: $file"
+  if [[ -e $file ]]; then
+    [[ -f $file ]] || die "refusing to replace a non-regular file: $file"
+    return 0
+  fi
+  tmp=$(mktemp -- "${file%/*}/.config.XXXXXX") || die 'cannot create configuration'
+  if ! printf 'catalog_dir=%s\n' "$dir" > "$tmp" || ! chmod 644 -- "$tmp"; then
+    rm -f -- "$tmp"
+    die 'cannot write configuration'
+  fi
+  mv -fT -- "$tmp" "$file" || { rm -f -- "$tmp"; die 'cannot install configuration'; }
+}
+
+# Precedence: explicit option, then STACKCTL_CATALOG_DIR, then the existing
+# user configuration. Only a clean installation without a selection prompts;
+# without a terminal the default is used, so automation needs no answers.
+select_catalog_dir() {
+  local requested=${1-} file stored default reply
+  if [[ -n $requested ]]; then
+    requested=$(absolute_dir "$requested") || die 'catalog directory must be an absolute path'
+  fi
+  file=$(config_root)/config
+  if [[ -f $file ]]; then
+    stored=$(configured_catalog_dir "$file") || exit 1
+    if [[ -n $requested && $stored != "$requested" ]]; then
+      die "catalog directory already configured in $file; edit it manually to change it"
+    fi
+    printf '%s\n' "$stored"
+    return 0
+  fi
+  if [[ -n $requested ]]; then
+    printf '%s\n' "$requested"
+    return 0
+  fi
+  default=$(config_root)
+  if [[ -t 0 ]]; then
+    printf 'Default catalog: %s/stacks.yaml\n' "$default" >&2
+    printf 'Catalog directory [%s]: ' "$default" >&2
+    IFS= read -r reply || reply=''
+    if [[ -z $reply ]]; then
+      printf '%s\n' "$default"
+      return 0
+    fi
+    absolute_dir "$reply" || die 'catalog directory must be an absolute path'
+    return 0
+  fi
+  printf '%s\n' "$default"
+}
+
 install_from_main() (
-  local repo=$1 dir=$2 rev stage target
+  local repo=$1 dir=$2 catalog=${3-} rev stage target
   [[ $EUID != 0 ]] || die 'run as a regular user'
   [[ $repo =~ ^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] || die 'expected OWNER/REPO'
   [[ $dir == /* ]] || die 'installation directory must be absolute'
@@ -43,6 +129,7 @@ install_from_main() (
     tail -n +5 "$stage/source"
   } > "$stage/stackctl"
   bash -n "$stage/stackctl" || die 'invalid shell syntax'
+  [[ -z $catalog ]] || write_catalog_config "$catalog"
   if [[ -f $target ]] && cmp -s -- "$target" "$stage/stackctl"; then
     [[ -x $target ]] || die 'installed command is not executable'
     printf 'Already installed: %s\n' "$rev"
@@ -76,13 +163,28 @@ case ${1-} in
   ''|-h|--help) usage; exit ;;
   --version) printf '%s\n' "${source_revision:-uninstalled}"; exit ;;
   install)
-    [[ $# == 2 && -z $source_repo ]] || die 'use the uninstalled script: bash stackctl install OWNER/REPO'
-    install_from_main "$2" "$HOME/.local/bin"; exit ;;
+    [[ -z $source_repo ]] || die 'use the uninstalled script: bash stackctl install OWNER/REPO'
+    shift
+    catalog=''
+    while [[ ${1-} == --catalog-dir ]]; do
+      [[ $# -ge 2 && -n $2 && -z $catalog ]] || die 'use --catalog-dir DIR once'
+      catalog=$2
+      shift 2
+    done
+    [[ $# == 1 ]] || die 'use the uninstalled script: bash stackctl install [--catalog-dir DIR] OWNER/REPO'
+    if [[ -z $catalog ]]; then
+      catalog=${STACKCTL_CATALOG_DIR-}
+    fi
+    catalog=$(select_catalog_dir "$catalog")
+    [[ -n ${HOME-} ]] || die 'HOME is not set'
+    install_from_main "$1" "$HOME/.local/bin" "$catalog"
+    exit ;;
   update)
     [[ $# == 1 && -n $source_repo ]] || die 'run update from an installed stackctl'
     self=$(realpath -e -- "${BASH_SOURCE[0]}")
     [[ ${self##*/} == stackctl ]] || die 'installation path cannot be identified'
-    install_from_main "$source_repo" "${self%/*}"; exit ;;
+    install_from_main "$source_repo" "${self%/*}"
+    exit ;;
 esac
 
 file=''
